@@ -1,0 +1,108 @@
+name: Corregir el final de Sara
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/final-sara.yml']
+permissions:
+  contents: write
+jobs:
+  corregir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Preparar voz y pictogramas
+        run: |
+          python -m pip install 'piper-tts>=1.5,<2' pillow
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          python -m piper.download_voices es_ES-sharvard-medium --data-dir /tmp
+      - name: Cambiar solo la última frase y sus recursos
+        run: |
+          python - <<'PY'
+          import base64, copy, hashlib, io, json, pathlib, re, subprocess, tempfile, wave
+          from PIL import Image, ImageDraw, ImageFont
+          from piper import PiperVoice, SynthesisConfig
+          p=pathlib.Path('cuentos/sara-la-superheroina.html')
+          h=p.read_text(encoding='utf-8')
+          start=h.index('const D=')+8
+          d,end=json.JSONDecoder().raw_decode(h[start:])
+          old=copy.deepcopy(d)
+          new='Desde ese día, los animales vivieron seguros en la selva y recibían a Sara con una gran sonrisa.'
+          if d['rows'][-1]['text']==new:
+              print('La frase ya está corregida')
+              raise SystemExit(0)
+          assert d['rows'][-1]['text']=='Después visitó a un simpático dentista llamado Samuel para revisar su sonrisa.'
+          # Reuse the original pictograms, changing only the strip for the last sentence.
+          def crop(i,box):
+              im=Image.open(io.BytesIO(base64.b64decode(d['rows'][i]['img'].split(',',1)[1]))).convert('RGB')
+              x,y=im.size
+              coords=tuple(round(v*(x/874 if j%2==0 else y/[212,197,183,183,250][i])) for j,v in enumerate(box))
+              return im.crop(coords)
+          canvas=Image.new('RGB',(874,210),'white')
+          draw=ImageDraw.Draw(canvas)
+          draw.rounded_rectangle((47,2,826,207),radius=12,outline='#397546',width=2)
+          font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',17)
+          items=[
+              (4,(60,18,162,90),['Desde ese','día,']),
+              (2,(733,22,812,106),['los animales']),
+              (3,(449,19,531,117),['vivieron','seguros']),
+              (1,(742,32,813,119),['en la selva']),
+              (3,(68,20,147,117),['y recibían','a Sara']),
+              (4,(488,154,583,210),['con una gran','sonrisa.'])
+          ]
+          for i,(r,box,lines) in enumerate(items):
+              center=112+i*130
+              im=crop(r,box)
+              im.thumbnail((108,104),Image.Resampling.LANCZOS)
+              canvas.paste(im,(center-im.width//2,18+(104-im.height)//2))
+              for j,line in enumerate(lines):
+                  draw.text((center,140+j*23),line,font=font,fill='#222222',anchor='mt')
+          buf=io.BytesIO()
+          canvas.save(buf,format='JPEG',quality=94)
+          d['rows'][-1]={'text':new,'img':'data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()}
+          assert d['rows'][:-1]==old['rows'][:-1]
+          assert all(d[k]==old[k] for k in old if k!='rows')
+          h=h[:start]+json.dumps(d,ensure_ascii=False)+h[start+end:]
+          a=h.index('const audioMap=')+len('const audioMap=')
+          manifest,n=json.JSONDecoder().raw_decode(h[a:])
+          texts={new,' '.join(r['text'] for r in d['rows']),*new.split()}
+          dest=p.parent/'audio-cuentos'
+          voice=PiperVoice.load('/tmp/es_ES-sharvard-medium.onnx')
+          cfg=SynthesisConfig(speaker_id=1,length_scale=1.25)
+          count=0
+          with tempfile.TemporaryDirectory() as tmp:
+              for t in sorted(texts):
+                  key=hashlib.sha256(t.encode()).hexdigest()[:32]
+                  mp3=dest/(key+'.mp3')
+                  if not mp3.exists() or mp3.stat().st_size<=500:
+                      wav=pathlib.Path(tmp)/'voz.wav'
+                      with wave.open(str(wav),'wb') as f:
+                          voice.synthesize_wav(t,f,syn_config=cfg)
+                      subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-y','-i',str(wav),'-codec:a','libmp3lame','-b:a','64k',str(mp3)],check=True)
+                      count+=1
+                  assert mp3.stat().st_size>500
+                  manifest[t]=key
+          h=h[:a]+json.dumps(manifest,ensure_ascii=False)+h[a+n:]
+          assert all((dest/(key+'.mp3')).stat().st_size>500 for key in manifest.values())
+          for js in re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>',h,re.S):
+              with tempfile.NamedTemporaryFile(suffix='.js',mode='w',encoding='utf-8') as f:
+                  f.write(js);f.flush()
+                  subprocess.run(['node','--check',f.name],check=True)
+          p.write_text(h,encoding='utf-8')
+          print('Final corregido:',new)
+          print('Nuevos MP3:',count)
+          PY
+      - name: Publicar la corrección
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add cuentos/sara-la-superheroina.html cuentos/audio-cuentos
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Corregir únicamente el final de Sara y su audio'
+          git pull --rebase
+          git push
